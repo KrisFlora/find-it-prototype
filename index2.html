@@ -115,7 +115,7 @@ const STABLE = 4;         // 同一个结果连续出现几次才换提示
 const LOST_MS = 3000;      // 多久没看到算「这里没有」
 const NEAR = 0.4;          // 框宽超过画面的 40% 算「很近」
 const DETECT_EVERY = 120;  // 毫秒
-const OCR_SHOW_MS = 10000; // 识别出的文字在屏幕上留多久
+const OCR_SHOW_MS = 6000;  // 框在屏幕上留多久
 const OCR_MAX_CHARS = 80;  // 只读最关键的短文本
 
 const $ = (id) => document.getElementById(id);
@@ -128,7 +128,7 @@ let last = null;                 // 最近一次识别结果
 let candidate = null, candCount = 0, shown = "idle";
 let lastSeen = 0, searchStart = 0, lostSpokenAt = 0, placeIdx = 0;
 let lastDetect = 0, lastTs = 0;
-let ocrWorker = null, ocrBusy = false, ocrText = "", ocrUntil = 0, holdUntil = 0; // 文字识别状态
+let ocrWorker = null, ocrBusy = false, ocrText = "", ocrBoxes = [], ocrUntil = 0, holdUntil = 0; // 文字识别状态
 
 function log(t) { $("log").textContent += t + "\n"; }
 function places() { return $("places").value.split(/[、,，\s]+/).filter(Boolean); }
@@ -263,17 +263,26 @@ async function readText() {
     const frame = grabFrame();
     const w = await getOCR();
     const { data } = await w.recognize(frame);
-    let text = (data.lines || []).filter(l => l.confidence >= ocrMinConf).map(l => l.text.trim()).filter(Boolean).join("，");
+    const sc = frame.width / sourceW;           // 截图相对原画面的缩放
+    let text = "", boxes = [];
+    for (const l of (data.lines || [])) {
+      const t = l.text.trim();
+      if (l.confidence < ocrMinConf || !t) continue;
+      if (text.length >= OCR_MAX_CHARS) break;
+      text += (text ? "，" : "") + t;
+      const b = l.bbox;                          // 换算回原画面坐标
+      boxes.push({ x: b.x0 / sc, y: b.y0 / sc, w: (b.x1 - b.x0) / sc, h: (b.y1 - b.y0) / sc });
+    }
     if (!data.lines && data.confidence >= ocrMinConf) text = data.text;
     text = (text || "").replace(/\s+/g, " ").replace(/([\u4e00-\u9fa5，。：、])\s+/g, "$1").trim();
     if (text.length > OCR_MAX_CHARS) text = text.slice(0, OCR_MAX_CHARS);
     log("OCR " + text);
     const now = performance.now();
     if (text) {
-      ocrText = text; ocrUntil = now + OCR_SHOW_MS; holdUntil = now + 3000 + text.length * 300;
+      ocrText = text; ocrBoxes = boxes; ocrUntil = now + OCR_SHOW_MS; holdUntil = now + 3000 + text.length * 300;
       say(text, "文字识别结果；没读对就靠近一点再点「读字」");
     } else {
-      holdUntil = now + 4000;
+      ocrBoxes = []; holdUntil = now + 4000;
       say("没读到文字，请靠近一点，对准，拿稳再试");
     }
   } catch (e) {
@@ -283,27 +292,25 @@ async function readText() {
   ocrBusy = false; $("read").disabled = false;
 }
 
-// 把识别出的文字用黄字黑底大字叠在画面上（三种模式通用）
-function banner(x, w, yBottom, size) {
-  ctx.font = `bold ${size}px -apple-system,"PingFang SC",sans-serif`;
-  const maxW = w - size, lines = []; let cur = "";
-  for (const ch of ocrText) {
-    if (ctx.measureText(cur + ch).width > maxW && cur) { lines.push(cur); cur = ch; } else cur += ch;
-  }
-  if (cur) lines.push(cur);
-  const lh = size * 1.35, show = lines.slice(0, 5), h = show.length * lh + size * 0.8, y0 = yBottom - h;
-  ctx.fillStyle = "rgba(0,0,0,.88)"; ctx.fillRect(x, y0, w, h);
-  ctx.strokeStyle = "#ffbe3c"; ctx.lineWidth = 2 * devicePixelRatio; ctx.strokeRect(x, y0, w, h);
-  ctx.fillStyle = "#ffe14a"; ctx.textBaseline = "top";
-  show.forEach((t, i) => ctx.fillText(t, x + size * 0.5, y0 + size * 0.4 + i * lh));
-  ctx.textBaseline = "alphabetic";
-}
+// 只把「接下来要读的那几行」用黄框圈出来，不在画面上显示文字
 function drawOCR(now) {
-  if (!ocrText || now > ocrUntil) return;
+  if (!ocrBoxes.length || now > ocrUntil) return;
   const W = view.width, H = view.height, dpr = devicePixelRatio;
-  if (mode === "vr") { for (let i = 0; i < 2; i++) banner(i * W / 2 + 6 * dpr, W / 2 - 12 * dpr, H - 10 * dpr, 20 * dpr); }
-  else if (mode === "hud") { const S = Math.min(W, H) * 0.8; banner((W - S) / 2, S, (H + S) / 2, Math.max(16 * dpr, S / 14)); }
-  else banner(8 * dpr, W - 16 * dpr, H - 40 * dpr, 24 * dpr);
+  ctx.save(); ctx.strokeStyle = "#ffe14a"; ctx.lineWidth = 3 * dpr;
+  const pad = 4;
+  if (mode === "vr") {
+    const eyeW = W / 2, s = Math.min(eyeW / sourceW, H / sourceH);
+    for (let i = 0; i < 2; i++) {
+      const ox = i * eyeW, dx = ox + (eyeW - sourceW * s) / 2, dy = (H - sourceH * s) / 2;
+      ctx.save(); ctx.beginPath(); ctx.rect(ox, 0, eyeW, H); ctx.clip();
+      for (const b of ocrBoxes) ctx.strokeRect(dx + (b.x - pad) * s, dy + (b.y - pad) * s, (b.w + 2 * pad) * s, (b.h + 2 * pad) * s);
+      ctx.restore();
+    }
+  } else if (mode === "cam") {
+    const f = fit(sourceW, sourceH, W, H);
+    for (const b of ocrBoxes) ctx.strokeRect(f.x + (b.x - pad) * f.s, f.y + (b.y - pad) * f.s, (b.w + 2 * pad) * f.s, (b.h + 2 * pad) * f.s);
+  }
+  ctx.restore(); // 眼镜小屏是抽象图标界面，不画框
 }
 
 // ---------- 画面 ----------
@@ -423,7 +430,7 @@ function nextPlace() {
   shown = "lost"; lostSpokenAt = performance.now(); searchStart = performance.now();
   say(`那去${p.length ? p[placeIdx % p.length] : "别的地方"}看看`);
 }
-function stopSearch() { searching = false; shown = "idle"; ocrText = ""; say("好，停下了"); }
+function stopSearch() { searching = false; shown = "idle"; ocrText = ""; ocrBoxes = []; say("好，停下了"); }
 
 $("find").onclick = startSearch;
 $("next").onclick = nextPlace;
