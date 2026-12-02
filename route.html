@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>步行导航原型</title>
+<style>
+  :root { --g:#39ff78; --y:#ffbe3c; --r:#ff6b5b; --w:#ebebeb; --bg:#111; --panel:#1c1c1c; --line:#333; --muted:#999; }
+  * { box-sizing:border-box; }
+  html,body { margin:0; min-height:100%; background:var(--bg); color:var(--w);
+    font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif; -webkit-tap-highlight-color:transparent; }
+  body { padding:12px; padding-top:max(12px,env(safe-area-inset-top)); padding-bottom:max(12px,env(safe-area-inset-bottom)); }
+  .tabs { display:flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; margin-bottom:12px; }
+  .tabs button { flex:1; border:0; border-radius:0; background:transparent; }
+  .tabs button.on { background:#2b2b2b; color:var(--g); }
+  button { font:inherit; font-size:16px; color:var(--w); background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:12px 14px; }
+  button.main { background:var(--g); color:#000; border:0; font-size:20px; padding:16px; }
+  button.warn { border-color:var(--y); color:var(--y); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0; }
+  .row > button { flex:1; min-width:30%; }
+  #say { min-height:92px; padding:14px; font-size:24px; line-height:1.4; border:1px solid var(--line); border-radius:12px; background:var(--panel); }
+  #say.bad { border-color:var(--r); color:var(--r); }
+  #info { margin:10px 0; padding:10px 12px; font-size:14px; line-height:1.7; color:#ccc; border:1px solid var(--line); border-radius:12px; white-space:pre-line; }
+  .note { color:var(--muted); font-size:13px; line-height:1.6; margin:10px 0; }
+  textarea { width:100%; height:90px; background:#000; color:var(--w); border:1px solid var(--line); border-radius:8px; font:12px monospace; padding:8px; }
+  label { color:var(--muted); font-size:14px; }
+  .hide { display:none; }
+</style>
+</head>
+<body>
+<div class="tabs">
+  <button id="tRec" class="on">录制路线</button>
+  <button id="tNav">导航</button>
+</div>
+
+<div id="say">准备好了</div>
+<div id="info">还没开始</div>
+
+<div id="recPane">
+  <div class="row"><button id="recGo" class="main">开始录制</button></div>
+  <div class="row">
+    <button id="mark" class="warn">添加地标</button>
+    <button id="recStop">结束并保存</button>
+  </div>
+  <p class="note">请视力正常的人带着手机，沿要走的路线走一遍。到小区门口、便利店、路口、站牌这些位置时，点「添加地标」并写上名字。录制只能在室外进行，需要等 GPS 稳定。</p>
+</div>
+
+<div id="navPane" class="hide">
+  <div class="row"><button id="navGo" class="main">开始导航</button></div>
+  <div class="row">
+    <button id="navStop">停止</button>
+    <button id="sim" class="warn">模拟走一遍（测试用）</button>
+  </div>
+  <label><input id="head" type="checkbox" checked> 头戴模式（转向提示要稳定更久才说）</label>
+  <p class="note">导航时请保持屏幕常亮。看到路口提示时请停下，由你自己确认安全。本页只是原型，不能代替盲杖，也不要让视障者独自在街上使用。</p>
+</div>
+
+<div class="row">
+  <button id="exp">导出路线</button>
+  <button id="imp">导入路线</button>
+  <button id="clr">清除路线</button>
+</div>
+<textarea id="io" placeholder="导出的路线会显示在这里；要导入，把路线内容粘贴到这里再点「导入路线」"></textarea>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const R = 6371000, RAD = Math.PI / 180;
+let mode = "rec", route = null, G = null;            // route：录好的路线；G：算好的几何数据
+let watchId = null, wake = null, heading = null, simTimer = null;
+let rec = null, lastFix = null, lastIdx = 0, lastSay = {}, turn = { sign: 0, since: 0 };
+
+// ---------- 存取 ----------
+function saveRoute() { try { localStorage.setItem("route", JSON.stringify(route)); } catch (e) {} }
+function loadRoute() { try { return JSON.parse(localStorage.getItem("route") || "null"); } catch (e) { return null; } }
+
+// ---------- 说话 ----------
+let zh = null;
+function pickVoice() { const v = speechSynthesis.getVoices(); zh = v.find(x => /zh[-_]CN/i.test(x.lang)) || v.find(x => /^zh/i.test(x.lang)) || null; }
+if ("speechSynthesis" in window) { pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+function say(t, bad) {
+  $("say").textContent = t; $("say").classList.toggle("bad", !!bad);
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(t); u.lang = "zh-CN"; if (zh) u.voice = zh; u.rate = 1.05; speechSynthesis.speak(u);
+}
+// 同一类提示，至少隔 gap 毫秒才再说一次，避免啰嗦
+function sayLimited(key, t, gap, bad) { const n = Date.now(); if (n - (lastSay[key] || 0) < gap) return; lastSay[key] = n; say(t, bad); }
+function info(t) { $("info").textContent = t; }
+
+// ---------- 几何 ----------
+function dist(a, b) { return Math.hypot((b.lon - a.lon) * RAD * Math.cos((a.lat + b.lat) / 2 * RAD) * R, (b.lat - a.lat) * RAD * R); }
+function toXY(p, o) { return { x: (p.lon - o.lon) * RAD * Math.cos(o.lat * RAD) * R, y: (p.lat - o.lat) * RAD * R }; }
+const norm = (a) => ((a + 540) % 360) - 180;          // 角度差归到 -180 ~ 180
+
+// 把当前位置「吸」到录好的路线上：只在上次位置附近找，避免跳到路线另一头
+function snap(p, from, to) {
+  const q = toXY(p, G.o); let best = null;
+  for (let i = Math.max(0, from); i < Math.min(G.xy.length - 1, to); i++) {
+    const a = G.xy[i], b = G.xy[i + 1], dx = b.x - a.x, dy = b.y - a.y, L2 = dx * dx + dy * dy || 1;
+    const t = Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / L2));
+    const d = Math.hypot(q.x - (a.x + t * dx), q.y - (a.y + t * dy));
+    if (!best || d < best.d) best = { d, i, s: G.cum[i] + t * Math.sqrt(L2) };
+  }
+  return best;
+}
+function pointAt(s) {
+  s = Math.max(0, Math.min(G.total, s)); let i = 0;
+  while (i < G.cum.length - 2 && G.cum[i + 1] < s) i++;
+  const a = G.pts[i], b = G.pts[i + 1], t = (s - G.cum[i]) / ((G.cum[i + 1] - G.cum[i]) || 1);
+  return { lat: a.lat + (b.lat - a.lat) * t, lon: a.lon + (b.lon - a.lon) * t };
+}
+function bearingAt(s) {                                  // 路线在 s 处，往前看 15 米的方向
+  const a = toXY(pointAt(s), G.o), b = toXY(pointAt(s + 15), G.o);
+  return (Math.atan2(b.x - a.x, b.y - a.y) / RAD + 360) % 360;
+}
+function prepare() {
+  if (!route || !route.pts || route.pts.length < 2) { G = null; return false; }
+  const pts = route.pts, o = pts[0], xy = pts.map(p => toXY(p, o)), cum = [0];
+  for (let i = 1; i < xy.length; i++) cum.push(cum[i - 1] + Math.hypot(xy[i].x - xy[i - 1].x, xy[i].y - xy[i - 1].y));
+  G = { pts, o, xy, cum, total: cum[cum.length - 1], marks: [] };
+  G.marks = (route.marks || []).map(m => ({ ...m, s: snap(m, 0, xy.length).s, f: {} })).sort((a, b) => a.s - b.s);
+  return true;
+}
+
+// ---------- 传感器 ----------
+function onOri(e) {
+  if (e.webkitCompassHeading != null) heading = e.webkitCompassHeading;          // iPhone
+  else if (e.absolute && e.alpha != null) heading = (360 - e.alpha) % 360;       // 安卓
+}
+async function startSensors(onPos) {
+  try { if (typeof DeviceOrientationEvent !== "undefined" && DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  addEventListener("deviceorientationabsolute", onOri, true); addEventListener("deviceorientation", onOri, true);
+  try { wake = await navigator.wakeLock.request("screen"); } catch (e) {}          // 屏幕常亮
+  if (!navigator.geolocation) { say("这个浏览器不支持定位", true); return false; }
+  watchId = navigator.geolocation.watchPosition(
+    (p) => onPos({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, hd: p.coords.heading, sp: p.coords.speed }),
+    (e) => say("定位失败：" + e.message + "。请到室外并允许定位", true),
+    { enableHighAccuracy: true, maximumAge: 1000, timeout: 15000 });
+  return true;
+}
+function stopSensors() {
+  if (watchId != null) navigator.geolocation.clearWatch(watchId); watchId = null;
+  if (simTimer) clearInterval(simTimer); simTimer = null;
+  removeEventListener("deviceorientationabsolute", onOri, true); removeEventListener("deviceorientation", onOri, true);
+  if (wake) { try { wake.release(); } catch (e) {} wake = null; }
+}
+function unlockSpeech() { if ("speechSynthesis" in window) speechSynthesis.speak(new SpeechSynthesisUtterance("")); }
+
+// ---------- 录制 ----------
+function onRec(p) {
+  lastFix = p;
+  if (p.acc > 30) { info(`定位精度 ${Math.round(p.acc)} 米，太差，先别走，等 GPS 稳定`); return; }
+  const last = rec.pts[rec.pts.length - 1];
+  if (!last || dist(last, p) >= 5) rec.pts.push({ lat: p.lat, lon: p.lon });
+  let len = 0; for (let i = 1; i < rec.pts.length; i++) len += dist(rec.pts[i - 1], rec.pts[i]);
+  info(`录制中\n路线点：${rec.pts.length} 个，约 ${Math.round(len)} 米\n地标：${rec.marks.length} 个\n定位精度：${Math.round(p.acc)} 米`);
+}
+$("recGo").onclick = async () => {
+  unlockSpeech(); rec = { pts: [], marks: [] }; lastFix = null;
+  if (await startSensors(onRec)) say("开始录制，请沿路线正常行走");
+};
+$("mark").onclick = () => {
+  if (!rec || !lastFix) { say("还没开始录制，或者还没定到位置", true); return; }
+  const name = prompt("地标名称（例如：小区门口、便利店、红绿灯路口、公交站牌）"); if (!name) return;
+  const cross = confirm("这里是需要过马路的路口吗？");
+  rec.marks.push({ name, cross, lat: lastFix.lat, lon: lastFix.lon }); say("已添加地标：" + name);
+};
+$("recStop").onclick = () => {
+  if (!rec) return; stopSensors();
+  if (rec.pts.length < 2) { say("路线太短，没有保存", true); rec = null; return; }
+  route = rec; rec = null; saveRoute(); prepare();
+  say(`已保存，全长约 ${Math.round(G.total)} 米，${route.marks.length} 个地标`);
+};
+
+// ---------- 导航 ----------
+function onNav(p) {
+  if (p.acc > 30) { info(`定位精度 ${Math.round(p.acc)} 米`); sayLimited("acc", "定位不太准，请稍等", 15000); return; }
+  const sn = snap(p, lastIdx - 3, lastIdx + 25) || snap(p, 0, G.xy.length);
+  if (sn.d > 25) { info(`偏离路线 ${Math.round(sn.d)} 米`); sayLimited("off", "好像偏离路线了，请停下，不要继续走", 10000, true); return; }
+  lastIdx = sn.i; const s = sn.s, left = G.total - s;
+
+  // 到达提示
+  if (left <= 5) { say("到终点了，请你自己再确认一下周围"); navStop(false); return; }
+  if (left <= 20) sayLimited("end", "快到终点了，约 " + Math.round(left) + " 米", 60000);
+
+  // 地标提示：60 米、20 米、到达各说一次
+  for (const m of G.marks) {
+    const ahead = m.s - s;
+    if (ahead > 40 && ahead <= 60 && !m.f.a60) { m.f.a60 = 1; say(`前方约 60 米，${m.name}`); }
+    else if (ahead > 6 && ahead <= 20 && !m.f.a20) { m.f.a20 = 1; say(m.cross ? "前方约 20 米是路口，请放慢脚步" : `前方约 20 米，${m.name}`); }
+    else if (ahead <= 6 && ahead > -8 && !m.f.at) { m.f.at = 1; say(m.cross ? "到路口了，请停下，由你自己确认安全后再过" : `到了，${m.name}`); }
+  }
+
+  // 转向提示：走动时用 GPS 行进方向，站着用指南针；稳定一会儿才说，避免头一转就乱报
+  const hd = (p.sp > 0.8 && p.hd != null && !isNaN(p.hd)) ? p.hd : heading;
+  let line = "";
+  if (hd != null) {
+    const diff = norm(bearingAt(s) - hd), sign = Math.abs(diff) > 35 ? Math.sign(diff) : 0, now = Date.now();
+    if (sign !== turn.sign) turn = { sign, since: now };
+    if (sign && now - turn.since > ($("head").checked ? 3000 : 1500))
+      sayLimited("turn", `请向${sign > 0 ? "右" : "左"}转约 ${Math.round(Math.abs(diff) / 10) * 10} 度`, 6000);
+    line = `\n朝向偏差：${Math.round(diff)} 度`;
+  }
+  const nx = G.marks.find(m => m.s > s);
+  info(`已走 ${Math.round(s)} / ${Math.round(G.total)} 米\n下一个地标：${nx ? nx.name + "，还有 " + Math.round(nx.s - s) + " 米" : "无"}\n离路线 ${Math.round(sn.d)} 米，定位精度 ${Math.round(p.acc)} 米${line}`);
+}
+async function navStart(sim) {
+  if (!route) route = loadRoute();
+  if (!prepare()) { say("还没有录好的路线，请先录制，或导入路线", true); return; }
+  unlockSpeech(); lastIdx = 0; turn = { sign: 0, since: 0 }; lastSay = {};
+  for (const m of G.marks) m.f = {};
+  say(`开始导航，全程约 ${Math.round(G.total)} 米`);
+  if (sim) {                                             // 模拟：不用 GPS，沿着录好的路线自己「走」
+    let s = 0; simTimer = setInterval(() => {
+      s += 4; const q = pointAt(s), hd = bearingAt(s); heading = hd;
+      onNav({ lat: q.lat, lon: q.lon, acc: 5, hd, sp: 1.4 }); if (s > G.total) navStop(false);
+    }, 500);
+  } else await startSensors(onNav);
+}
+function navStop(speak = true) { stopSensors(); if (speak) say("已停止导航"); }
+$("navGo").onclick = () => navStart(false);
+$("sim").onclick = () => navStart(true);
+$("navStop").onclick = () => navStop();
+
+// ---------- 其他 ----------
+function setMode(m) { mode = m; $("tRec").classList.toggle("on", m === "rec"); $("tNav").classList.toggle("on", m === "nav");
+  $("recPane").classList.toggle("hide", m !== "rec"); $("navPane").classList.toggle("hide", m !== "nav"); }
+$("tRec").onclick = () => setMode("rec"); $("tNav").onclick = () => setMode("nav");
+$("exp").onclick = () => { route = route || loadRoute(); $("io").value = route ? JSON.stringify(route) : ""; $("io").select(); say(route ? "路线已显示在下面，复制即可" : "还没有路线"); };
+$("imp").onclick = () => { try { const r = JSON.parse($("io").value); if (!r.pts || r.pts.length < 2) throw 0; route = r; saveRoute(); prepare(); say("导入成功，全长约 " + Math.round(G.total) + " 米"); } catch (e) { say("导入失败，内容格式不对", true); } };
+$("clr").onclick = () => { if (confirm("确定清除已保存的路线吗？")) { route = null; G = null; try { localStorage.removeItem("route"); } catch (e) {} say("已清除"); } };
+
+route = loadRoute();
+if (prepare()) info(`已有保存的路线：约 ${Math.round(G.total)} 米，${route.marks.length} 个地标`);
+</script>
+</body>
+</html>
