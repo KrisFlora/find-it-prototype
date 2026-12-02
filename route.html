@@ -25,6 +25,7 @@
   textarea { width:100%; height:90px; background:#000; color:var(--w); border:1px solid var(--line); border-radius:8px; font:12px monospace; padding:8px; }
   label { color:var(--muted); font-size:14px; }
   .hide { display:none; }
+  #cam { width:100%; border-radius:12px; background:#000; display:block; margin-top:8px; }
 </style>
 </head>
 <body>
@@ -51,8 +52,9 @@
     <button id="navStop">停止</button>
     <button id="sim" class="warn">模拟走一遍（测试用）</button>
   </div>
+  <div id="camBox" class="hide"><canvas id="cam"></canvas><video id="vid" playsinline muted style="display:none"></video></div>
   <label><input id="head" type="checkbox" checked> 头戴模式（转向提示要稳定更久才说）</label>
-  <p class="note">导航时请保持屏幕常亮。看到路口提示时请停下，由你自己确认安全。本页只是原型，不能代替盲杖，也不要让视障者独自在街上使用。</p>
+  <p class="note">导航时会打开摄像头：画面上有指向路线的箭头，并识别红绿灯、长椅、公交车等地标，以及前方的行人和车辆。导航时请保持屏幕常亮。看到路口提示时请停下，由你自己确认安全。本页只是原型，不能代替盲杖，也不要让视障者独自在街上使用。</p>
 </div>
 
 <div class="row">
@@ -67,6 +69,7 @@ const $ = (id) => document.getElementById(id);
 const R = 6371000, RAD = Math.PI / 180;
 let mode = "rec", route = null, G = null;            // route：录好的路线；G：算好的几何数据
 let watchId = null, wake = null, heading = null, simTimer = null;
+let navState = { diff: null, s: 0, nx: null };
 let rec = null, lastFix = null, lastIdx = 0, lastSay = {}, turn = { sign: 0, since: 0 };
 
 // ---------- 存取 ----------
@@ -168,7 +171,7 @@ $("mark").onclick = () => {
 $("recStop").onclick = () => {
   if (!rec) return; stopSensors();
   if (rec.pts.length < 2) { say("路线太短，没有保存", true); rec = null; return; }
-  route = rec; rec = null; saveRoute(); prepare();
+  route = rec; rec = null; saveRoute(); prepare(); info("路线已保存");
   say(`已保存，全长约 ${Math.round(G.total)} 米，${route.marks.length} 个地标`);
 };
 
@@ -193,15 +196,15 @@ function onNav(p) {
 
   // 转向提示：走动时用 GPS 行进方向，站着用指南针；稳定一会儿才说，避免头一转就乱报
   const hd = (p.sp > 0.8 && p.hd != null && !isNaN(p.hd)) ? p.hd : heading;
-  let line = "";
+  let line = ""; navState = { diff: null, s, nx: null };
   if (hd != null) {
     const diff = norm(bearingAt(s) - hd), sign = Math.abs(diff) > 35 ? Math.sign(diff) : 0, now = Date.now();
     if (sign !== turn.sign) turn = { sign, since: now };
     if (sign && now - turn.since > ($("head").checked ? 3000 : 1500))
       sayLimited("turn", `请向${sign > 0 ? "右" : "左"}转约 ${Math.round(Math.abs(diff) / 10) * 10} 度`, 6000);
-    line = `\n朝向偏差：${Math.round(diff)} 度`;
+    line = `\n朝向偏差：${Math.round(diff)} 度`; navState.diff = diff;
   }
-  const nx = G.marks.find(m => m.s > s);
+  const nx = G.marks.find(m => m.s > s); navState.nx = nx;
   info(`已走 ${Math.round(s)} / ${Math.round(G.total)} 米\n下一个地标：${nx ? nx.name + "，还有 " + Math.round(nx.s - s) + " 米" : "无"}\n离路线 ${Math.round(sn.d)} 米，定位精度 ${Math.round(p.acc)} 米${line}`);
 }
 async function navStart(sim) {
@@ -210,6 +213,7 @@ async function navStart(sim) {
   unlockSpeech(); lastIdx = 0; turn = { sign: 0, since: 0 }; lastSay = {};
   for (const m of G.marks) m.f = {};
   say(`开始导航，全程约 ${Math.round(G.total)} 米`);
+  await startCamera();
   if (sim) {                                             // 模拟：不用 GPS，沿着录好的路线自己「走」
     let s = 0; simTimer = setInterval(() => {
       s += 4; const q = pointAt(s), hd = bearingAt(s); heading = hd;
@@ -217,10 +221,78 @@ async function navStart(sim) {
     }, 500);
   } else await startSensors(onNav);
 }
-function navStop(speak = true) { stopSensors(); if (speak) say("已停止导航"); }
+function navStop(speak = true) { stopSensors(); stopCamera(); if (speak) say("已停止导航"); }
 $("navGo").onclick = () => navStart(false);
 $("sim").onclick = () => navStart(true);
 $("navStop").onclick = () => navStop();
+
+// ---------- 实景：摄像头画面 + 方向箭头 + 地标/障碍识别 ----------
+const CNM = { person: "行人", bicycle: "自行车", car: "汽车", motorcycle: "摩托车", bus: "公交车", truck: "卡车", dog: "狗",
+  "traffic light": "红绿灯", bench: "长椅", "fire hydrant": "消防栓", "stop sign": "停车标志" };
+const OBST = ["person", "bicycle", "car", "motorcycle", "bus", "truck", "dog"];            // 要躲的
+const LMK = { "traffic light": ["红绿灯", "信号灯", "路口"], bench: ["长椅"], bus: ["公交"], "fire hydrant": ["消防栓"], "stop sign": ["停车标志"] }; // 录制时地标名里含这些词，就能被对上
+let camStream = null, detector = null, dets = [], camRun = false, lastDet = 0, lastTs = 0;
+const vid = $("vid"), cam = $("cam"), cx = cam.getContext("2d");
+
+async function loadDetector() {
+  try {
+    const { FilesetResolver, ObjectDetector } = await import("./lib/vision_bundle.mjs");
+    const v = await FilesetResolver.forVisionTasks("./lib/wasm");
+    const o = (d) => ({ baseOptions: { modelAssetPath: "./models/efficientdet_lite0.tflite", delegate: d }, scoreThreshold: 0.35, maxResults: 10, runningMode: "VIDEO" });
+    try { detector = await ObjectDetector.createFromOptions(v, o("GPU")); } catch (e) { detector = await ObjectDetector.createFromOptions(v, o("CPU")); }
+  } catch (e) { detector = null; sayLimited("det", "地标识别没加载成功，只用定位和箭头导航", 60000); }
+}
+async function startCamera() {
+  try {
+    camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    vid.srcObject = camStream; await vid.play();
+    cam.width = 640; cam.height = Math.round(640 * vid.videoHeight / vid.videoWidth) || 360;
+    $("camBox").classList.remove("hide"); camRun = true; requestAnimationFrame(drawCam);
+  } catch (e) { say("摄像头打不开，只用定位导航", true); return; }
+  if (!detector) loadDetector();                          // 后台加载，不挡住导航
+}
+function stopCamera() { camRun = false; if (camStream) camStream.getTracks().forEach(t => t.stop()); camStream = null; dets = []; $("camBox").classList.add("hide"); }
+
+function detect(now) {
+  const ts = Math.max(now, lastTs + 1); lastTs = ts;
+  const r = detector.detectForVideo(vid, ts), vw = vid.videoWidth, vh = vid.videoHeight; dets = [];
+  for (const d of r.detections) { const c = d.categories[0]; if (CNM[c.categoryName]) dets.push({ name: c.categoryName, box: d.boundingBox }); }
+  const nx = navState.nx, near = nx ? nx.s - navState.s : 999;
+  for (const d of dets) {
+    const b = d.box, mid = (b.originX + b.width / 2) / vw;
+    if (OBST.includes(d.name) && (b.width / vw > 0.3 || b.height / vh > 0.5) && mid > 0.25 && mid < 0.75)
+      sayLimited("obs", `前方有${CNM[d.name]}，请注意`, 5000, true);               // 又大又在正前方
+    const kw = LMK[d.name];
+    if (kw && nx && near < 50 && !nx.f.seen && kw.some(w => nx.name.includes(w))) {   // 看到的东西和下一个地标对得上
+      nx.f.seen = 1;
+      say(nx.cross ? `看到${CNM[d.name]}，前方是路口。我分辨不了灯的状态，请你自己确认安全` : `看到${CNM[d.name]}了，和「${nx.name}」吻合`);
+    }
+  }
+}
+function drawArrow(W, H) {
+  const d = navState.diff, nx = navState.nx;
+  cx.save(); cx.fillStyle = "rgba(0,0,0,.55)"; cx.fillRect(0, H - 34, W, 34);
+  cx.fillStyle = "#fff"; cx.font = "bold 18px sans-serif";
+  cx.fillText(nx ? `${nx.name} · 还有 ${Math.round(nx.s - navState.s)} 米` : "前往终点", 10, H - 10);
+  if (d != null) {                                        // 箭头指向路线方向：朝上就是直走，偏向哪边就往哪边转
+    cx.translate(W / 2, H * 0.58); cx.rotate(d * RAD);
+    cx.fillStyle = Math.abs(d) < 20 ? "rgba(57,255,120,.85)" : "rgba(255,190,60,.9)"; cx.strokeStyle = "#000"; cx.lineWidth = 4;
+    cx.beginPath(); cx.moveTo(0, -60); cx.lineTo(42, 10); cx.lineTo(14, 10); cx.lineTo(14, 60); cx.lineTo(-14, 60); cx.lineTo(-14, 10); cx.lineTo(-42, 10); cx.closePath(); cx.stroke(); cx.fill();
+  }
+  cx.restore();
+}
+function drawCam(now) {
+  if (!camRun) return;
+  const W = cam.width, H = cam.height; cx.drawImage(vid, 0, 0, W, H);
+  if (detector && vid.videoWidth && now - lastDet > 150) { lastDet = now; try { detect(now); } catch (e) {} }
+  const k = W / (vid.videoWidth || W);
+  for (const d of dets) {
+    const b = d.box; cx.strokeStyle = OBST.includes(d.name) ? "#ff6b5b" : "#39ff78"; cx.lineWidth = 3;
+    cx.strokeRect(b.originX * k, b.originY * k, b.width * k, b.height * k);
+    cx.font = "bold 18px sans-serif"; cx.fillStyle = cx.strokeStyle; cx.fillText(CNM[d.name], b.originX * k + 4, Math.max(18, b.originY * k - 6));
+  }
+  drawArrow(W, H); requestAnimationFrame(drawCam);
+}
 
 // ---------- 其他 ----------
 function setMode(m) { mode = m; $("tRec").classList.toggle("on", m === "rec"); $("tNav").classList.toggle("on", m === "nav");
